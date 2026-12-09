@@ -22,3 +22,60 @@ TARGET_COUNTS = {
 # Liczba produktów przypadających na jedno zamówienie
 MIN_ITEMS_PER_ORDER = 2
 MAX_ITEMS_PER_ORDER = 4
+
+# Docelowy rozkład statusów zamówień
+ORDER_STATUS_TARGETS = {
+    "NEW": 30,
+    "ACCEPTED": 45,
+    "PREPARING": 60,
+    "READY_FOR_DISPATCH": 75,
+    "IN_DELIVERY": 90,
+    "DELIVERED": 1125,
+    "CANCELLED": 75,
+}
+
+
+# Kolejność zmian statusów dla poszczególnych typów zamówień.
+# Każde nowe zamówienie początkowo otrzymuje status NEW.
+
+ORDER_STATUS_PATHS = {
+    "NEW": [],
+    "ACCEPTED": [
+        "ACCEPTED",
+    ],
+    "PREPARING": [
+        "ACCEPTED",
+        "PREPARING",
+    ],
+    "READY_FOR_DISPATCH": [
+        "ACCEPTED",
+        "PREPARING",
+        "READY_FOR_DISPATCH",
+    ],
+    "IN_DELIVERY": [
+        "ACCEPTED",
+        "PREPARING",
+        "READY_FOR_DISPATCH",
+        "IN_DELIVERY",
+    ],
+    "DELIVERED": [
+        "ACCEPTED",
+        "PREPARING",
+        "READY_FOR_DISPATCH",
+        "IN_DELIVERY",
+        "DELIVERED",
+    ],
+    "CANCELLED": [
+        "ACCEPTED",
+        "CANCELLED",
+    ],
+}
+
+ORDER_TRANSITION_DELAYS_MINUTES = {
+    "ACCEPTED": (5, 60),
+    "PREPARING": (15, 180),
+    "READY_FOR_DISPATCH": (60, 480),
+    "IN_DELIVERY": (30, 240),
+    "DELIVERED": (60, 480),
+    "CANCELLED": (15, 1440),
+}
