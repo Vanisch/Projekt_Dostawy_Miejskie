@@ -6,6 +6,9 @@ from src.generator_config import TARGET_COUNTS, RANDOM_SEED
 from datetime import date
 from src.generator_config import DATA_END
 
+import random
+from decimal import Decimal
+
 
 def generate_categories():
     """Uzupełnia tabelę kategorii do docelowych 8 rekordów."""
@@ -232,8 +235,93 @@ def generate_products():
     print("=== GENEROWANIE PRODUKTÓW ===")
     print("Liczba produktów w bazie:", total)
     
+    
+def generate_product_suppliers():
+    """Przypisuje co najmniej dwóch dostawców do każdego produktu."""
+
+    rng = random.Random(RANDOM_SEED + 3000)
+
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+
+            # Pobranie dostawców
+            cursor.execute("""
+                SELECT supplier_id
+                FROM suppliers
+                ORDER BY supplier_id;
+            """)
+            supplier_ids = [row[0] for row in cursor.fetchall()]
+
+            if len(supplier_ids) < 2:
+                raise RuntimeError("Potrzeba co najmniej dwóch dostawców.")
+
+            # Pobranie produktów i ich cen sprzedaży
+            cursor.execute("""
+                SELECT product_id, sale_price
+                FROM products
+                ORDER BY product_id;
+            """)
+            products = cursor.fetchall()
+
+            for product_id, sale_price in products:
+
+                # Sprawdzenie obecnych dostawców produktu
+                cursor.execute("""
+                    SELECT supplier_id
+                    FROM product_suppliers
+                    WHERE product_id = %s;
+                """, (product_id,))
+
+                existing = {
+                    row[0] for row in cursor.fetchall()
+                }
+
+                # Uzupełnienie do minimum dwóch dostawców
+                missing = max(0, 2 - len(existing))
+
+                candidates = [
+                    supplier_id
+                    for supplier_id in supplier_ids
+                    if supplier_id not in existing
+                ]
+
+                rng.shuffle(candidates)
+
+                for supplier_id in candidates[:missing]:
+
+                    # Cena zakupu wynosi 55–90% ceny sprzedaży
+                    percentage = Decimal(rng.randint(5500, 9000))
+                    purchase_price = (
+                        sale_price * percentage / Decimal(10000)
+                    ).quantize(Decimal("0.01"))
+
+                    cursor.execute("""
+                        INSERT INTO product_suppliers (
+                            product_id,
+                            supplier_id,
+                            purchase_price
+                        )
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (product_id, supplier_id)
+                        DO NOTHING;
+                    """, (
+                        product_id,
+                        supplier_id,
+                        purchase_price,
+                    ))
+
+            cursor.execute("""
+                SELECT COUNT(*)
+                FROM product_suppliers;
+            """)
+            total = cursor.fetchone()[0]
+
+    print("=== POWIĄZANIA PRODUKTÓW Z DOSTAWCAMI ===")
+    print("Liczba powiązań:", total)
+    
 if __name__ == "__main__":
     generate_categories()
     generate_suppliers()
     generate_couriers()
     generate_products()
+    generate_product_suppliers()
