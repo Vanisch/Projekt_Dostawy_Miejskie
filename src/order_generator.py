@@ -343,6 +343,147 @@ def build_order_data(final_status, reference_data, rng):
         "timeline": timeline,
         "items": items,
     }
+    
+def get_next_order_number():
+    """Wyznacza kolejny wolny numer zamówienia."""
+
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT COALESCE(
+                    MAX(
+                        SUBSTRING(
+                            order_number
+                            FROM '^ORD-2026-([0-9]+)$'
+                        )::BIGINT
+                    ),
+                    0
+                )
+                FROM orders
+                WHERE order_number ~ '^ORD-2026-[0-9]+$';
+            """)
+
+            last_number = cursor.fetchone()[0]
+
+    return last_number + 1
+
+def insert_order(cursor, order_number, order_data, statuses):
+    """
+    Zapisuje zamówienie, jego pozycje i historię statusów.
+
+    Funkcja działa wewnątrz transakcji zarządzanej przez wywołującego.
+    """
+
+    # 1. Utworzenie zamówienia ze statusem NEW
+    cursor.execute(
+        """
+        INSERT INTO orders (
+            order_number,
+            customer_id,
+            delivery_point_id,
+            courier_id,
+            status_id,
+            ordered_at,
+            delivery_fee
+        )
+        VALUES (%s, %s, %s, NULL, %s, %s, %s)
+        RETURNING order_id;
+        """,
+        (
+            order_number,
+            order_data["customer_id"],
+            order_data["delivery_point_id"],
+            statuses["NEW"],
+            order_data["ordered_at"],
+            order_data["delivery_fee"],
+        ),
+    )
+
+    order_id = cursor.fetchone()[0]
+
+    # 2. Dodanie pozycji zamówienia
+    cursor.executemany(
+        """
+        INSERT INTO order_items (
+            order_id,
+            product_id,
+            quantity,
+            unit_price_at_order
+        )
+        VALUES (%s, %s, %s, %s);
+        """,
+        [
+            (
+                order_id,
+                item["product_id"],
+                item["quantity"],
+                item["unit_price"],
+            )
+            for item in order_data["items"]
+        ],
+    )
+
+    # 3. Ustawienie prawidłowej daty pierwszego wpisu historii
+    cursor.execute(
+        """
+        UPDATE order_status_history
+        SET changed_at = %s
+        WHERE status_history_id = (
+            SELECT MAX(status_history_id)
+            FROM order_status_history
+            WHERE order_id = %s
+        );
+        """,
+        (order_data["ordered_at"], order_id),
+    )
+
+    # 4. Przechodzenie przez kolejne statusy
+    for status_code, elapsed in order_data["timeline"]:
+
+        changed_at = order_data["ordered_at"] + elapsed
+
+        if status_code == "IN_DELIVERY":
+            cursor.execute(
+                """
+                UPDATE orders
+                SET status_id = %s,
+                    courier_id = %s
+                WHERE order_id = %s;
+                """,
+                (
+                    statuses[status_code],
+                    order_data["courier_id"],
+                    order_id,
+                ),
+            )
+
+        else:
+            cursor.execute(
+                """
+                UPDATE orders
+                SET status_id = %s
+                WHERE order_id = %s;
+                """,
+                (statuses[status_code], order_id),
+            )
+
+        # Trigger tworzy nowy wpis historii z bieżącym czasem.
+        # Zastępujemy go wyliczonym czasem symulacji.
+        cursor.execute(
+            """
+            UPDATE order_status_history
+            SET changed_at = %s
+            WHERE status_history_id = (
+                SELECT MAX(status_history_id)
+                FROM order_status_history
+                WHERE order_id = %s
+            );
+            """,
+            (changed_at, order_id),
+        )
+
+    return order_id
+
 
 if __name__ == "__main__":
     rng = random.Random(RANDOM_SEED)
