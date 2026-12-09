@@ -79,3 +79,6 @@ ORDER_TRANSITION_DELAYS_MINUTES = {
     "DELIVERED": (60, 480),
     "CANCELLED": (15, 1440),
 }
+
+# Strefa czasowa wykorzystywana przy generowaniu dat
+PROJECT_TIMEZONE = "Europe/Warsaw"

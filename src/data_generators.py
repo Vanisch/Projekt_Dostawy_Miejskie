@@ -478,7 +478,7 @@ def generate_delivery_points():
 
     print("=== GENEROWANIE PUNKTÓW DOSTAW ===")
     print("Liczba punktów dostaw:", total)
-    
+ 
     
 if __name__ == "__main__":
     generate_categories()
