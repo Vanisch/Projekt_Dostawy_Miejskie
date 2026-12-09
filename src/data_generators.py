@@ -319,9 +319,51 @@ def generate_product_suppliers():
     print("=== POWIĄZANIA PRODUKTÓW Z DOSTAWCAMI ===")
     print("Liczba powiązań:", total)
     
+    
+def generate_customers():
+    """Uzupełnia tabelę klientów do docelowych 200 rekordów."""
+
+    fake = Faker("pl_PL")
+
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+
+            cursor.execute("SELECT COUNT(*) FROM customers;")
+            total = cursor.fetchone()[0]
+
+            while total < TARGET_COUNTS["customers"]:
+                number = total + 1
+
+                fake.seed_instance(RANDOM_SEED + number + 4000)
+
+                cursor.execute(
+                    """
+                    INSERT INTO customers (
+                        first_name,
+                        last_name,
+                        email,
+                        phone
+                    )
+                    VALUES (%s, %s, %s, %s);
+                    """,
+                    (
+                        fake.first_name(),
+                        fake.last_name(),
+                        f"klient{number}@example.com",
+                        fake.numerify("+48 6## ### ###"),
+                    ),
+                )
+
+                total += 1
+
+    print("=== GENEROWANIE KLIENTÓW ===")
+    print("Liczba klientów w bazie:", total)
+    
+    
 if __name__ == "__main__":
     generate_categories()
     generate_suppliers()
     generate_couriers()
     generate_products()
+    generate_customers()
     generate_product_suppliers()
