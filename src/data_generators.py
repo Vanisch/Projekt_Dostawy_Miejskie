@@ -1,6 +1,8 @@
 from src.database import get_connection
+
 from faker import Faker
 from src.generator_config import TARGET_COUNTS, RANDOM_SEED
+
 from datetime import date
 from src.generator_config import DATA_END
 
@@ -124,8 +126,114 @@ def generate_couriers():
 
     print("=== GENEROWANIE KURIERÓW ===")
     print("Liczba kurierów w bazie:", total)
+    
+def generate_products():
+    """Uzupełnia tabelę produktów do docelowych 50 rekordów."""
 
+    fake = Faker("pl_PL")
+
+    product_types = {
+        "Elektronika": [
+            "Monitor LED", "Telewizor", "Głośnik Bluetooth",
+            "Aparat cyfrowy", "Projektor", "Radio cyfrowe",
+        ],
+        "AGD": [
+            "Czajnik elektryczny", "Blender", "Ekspres do kawy",
+            "Odkurzacz", "Toster", "Mikrofalówka",
+        ],
+        "Dom i ogród": [
+            "Lampa biurkowa", "Zestaw narzędzi", "Doniczka",
+            "Krzesło ogrodowe", "Wąż ogrodowy",
+        ],
+        "Odzież": [
+            "Koszulka", "Bluza", "Kurtka", "Spodnie", "Sweter",
+        ],
+        "Obuwie": [
+            "Buty sportowe", "Trzewiki", "Sandały", "Półbuty",
+        ],
+        "Sport i rekreacja": [
+            "Mata treningowa", "Hantel", "Piłka",
+            "Plecak turystyczny",
+        ],
+        "Artykuły biurowe": [
+            "Zeszyt", "Długopis", "Segregator", "Papier do drukarki",
+        ],
+        "Akcesoria komputerowe": [
+            "Mysz komputerowa", "Klawiatura", "Podkładka",
+            "Kamera internetowa", "Hub USB",
+        ],
+    }
+
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+
+            # Pobranie istniejących kategorii
+            cursor.execute("""
+                SELECT category_id, name
+                FROM categories
+                ORDER BY category_id;
+            """)
+
+            categories = cursor.fetchall()
+
+            if not categories:
+                raise RuntimeError("Brak kategorii w bazie danych.")
+
+            # Sprawdzenie aktualnej liczby produktów
+            cursor.execute("SELECT COUNT(*) FROM products;")
+            total = cursor.fetchone()[0]
+
+            while total < TARGET_COUNTS["products"]:
+                number = total + 1
+
+                fake.seed_instance(RANDOM_SEED + number + 2000)
+
+                # Przypisanie produktu do istniejącej kategorii
+                category_id, category_name = categories[
+                    (total - 1) % len(categories)
+                ]
+
+                product_name = fake.random_element(
+                    elements=product_types.get(
+                        category_name, ["Produkt"]
+                    )
+                )
+
+                cursor.execute(
+                    """
+                    INSERT INTO products (
+                        category_id,
+                        sku,
+                        name,
+                        description,
+                        unit,
+                        sale_price
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s);
+                    """,
+                    (
+                        category_id,
+                        f"GEN-PRD-{number:04d}",
+                        f"{product_name} {number:03d}",
+                        fake.sentence(nb_words=8),
+                        "szt.",
+                        fake.pydecimal(
+                            left_digits=4,
+                            right_digits=2,
+                            positive=True,
+                            min_value=5,
+                            max_value=2500,
+                        ),
+                    ),
+                )
+
+                total += 1
+
+    print("=== GENEROWANIE PRODUKTÓW ===")
+    print("Liczba produktów w bazie:", total)
+    
 if __name__ == "__main__":
     generate_categories()
     generate_suppliers()
     generate_couriers()
+    generate_products()
