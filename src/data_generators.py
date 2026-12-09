@@ -1,6 +1,8 @@
 from src.database import get_connection
 from faker import Faker
 from src.generator_config import TARGET_COUNTS, RANDOM_SEED
+from datetime import date
+from src.generator_config import DATA_END
 
 
 def generate_categories():
@@ -79,8 +81,51 @@ def generate_suppliers():
     print("=== GENEROWANIE DOSTAWCÓW ===")
     print("Liczba dostawców w bazie:", total)
 
+def generate_couriers():
+    """Uzupełnia tabelę kurierów do docelowych 10 rekordów."""
 
+    fake = Faker("pl_PL")
+
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+
+            cursor.execute("SELECT COUNT(*) FROM couriers;")
+            total = cursor.fetchone()[0]
+
+            while total < TARGET_COUNTS["couriers"]:
+                fake.seed_instance(RANDOM_SEED + total + 1000)
+
+                number = total + 1
+
+                cursor.execute(
+                    """
+                    INSERT INTO couriers (
+                        first_name,
+                        last_name,
+                        phone,
+                        email,
+                        hired_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s);
+                    """,
+                    (
+                        fake.first_name(),
+                        fake.last_name(),
+                        fake.numerify("+48 5## ### ###"),
+                        f"kurier{number}@example.com",
+                        fake.date_between(
+                            start_date=date(2020, 1, 1),
+                            end_date=DATA_END,
+                        ),
+                    ),
+                )
+
+                total += 1
+
+    print("=== GENEROWANIE KURIERÓW ===")
+    print("Liczba kurierów w bazie:", total)
 
 if __name__ == "__main__":
     generate_categories()
     generate_suppliers()
+    generate_couriers()
