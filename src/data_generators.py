@@ -360,6 +360,126 @@ def generate_customers():
     print("Liczba klientów w bazie:", total)
     
     
+def generate_delivery_points():
+    """Uzupełnia punkty dostaw do docelowych 215 rekordów."""
+
+    fake = Faker("pl_PL")
+    fake.seed_instance(RANDOM_SEED + 5000)
+
+    rng = random.Random(RANDOM_SEED + 5000)
+
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+
+            # Znalezienie klientów bez adresu dostawy
+            cursor.execute("""
+                SELECT c.customer_id
+                FROM customers c
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM delivery_points dp
+                    WHERE dp.customer_id = c.customer_id
+                      AND dp.point_type = 'CUSTOMER_ADDRESS'
+                )
+                ORDER BY c.customer_id;
+            """)
+
+            customers_without_address = [
+                row[0] for row in cursor.fetchall()
+            ]
+
+            # Wygenerowanie adresów klientów
+            for customer_id in customers_without_address:
+
+                latitude = round(
+                    rng.uniform(51.70, 51.83), 6
+                )
+                longitude = round(
+                    rng.uniform(19.35, 19.60), 6
+                )
+
+                apartment = (
+                    fake.numerify("##")
+                    if rng.random() < 0.35
+                    else None
+                )
+
+                cursor.execute("""
+                    INSERT INTO delivery_points (
+                        customer_id,
+                        point_type,
+                        street,
+                        building_number,
+                        apartment_number,
+                        postal_code,
+                        city,
+                        latitude,
+                        longitude
+                    )
+                    VALUES (
+                        %s, 'CUSTOMER_ADDRESS', %s, %s,
+                        %s, %s, 'Łódź', %s, %s
+                    );
+                """, (
+                    customer_id,
+                    fake.street_name(),
+                    fake.building_number(),
+                    apartment,
+                    fake.numerify("90-###"),
+                    latitude,
+                    longitude,
+                ))
+
+            # Sprawdzenie aktualnej liczby punktów dostaw
+            cursor.execute("""
+                SELECT COUNT(*)
+                FROM delivery_points;
+            """)
+
+            total = cursor.fetchone()[0]
+
+            # Uzupełnienie brakujących punktów odbioru
+            while total < TARGET_COUNTS["delivery_points"]:
+
+                number = total + 1
+
+                latitude = round(
+                    rng.uniform(51.70, 51.83), 6
+                )
+                longitude = round(
+                    rng.uniform(19.35, 19.60), 6
+                )
+
+                cursor.execute("""
+                    INSERT INTO delivery_points (
+                        point_type,
+                        point_name,
+                        street,
+                        building_number,
+                        postal_code,
+                        city,
+                        latitude,
+                        longitude
+                    )
+                    VALUES (
+                        'PICKUP_POINT', %s, %s, %s,
+                        %s, 'Łódź', %s, %s
+                    );
+                """, (
+                    f"Punkt odbioru {number:03d}",
+                    fake.street_name(),
+                    fake.building_number(),
+                    fake.numerify("90-###"),
+                    latitude,
+                    longitude,
+                ))
+
+                total += 1
+
+    print("=== GENEROWANIE PUNKTÓW DOSTAW ===")
+    print("Liczba punktów dostaw:", total)
+    
+    
 if __name__ == "__main__":
     generate_categories()
     generate_suppliers()
@@ -367,3 +487,4 @@ if __name__ == "__main__":
     generate_products()
     generate_customers()
     generate_product_suppliers()
+    generate_delivery_points()
