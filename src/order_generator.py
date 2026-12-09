@@ -484,27 +484,269 @@ def insert_order(cursor, order_number, order_data, statuses):
 
     return order_id
 
+def generate_orders(dry_run=True):
+    """
+    Generuje brakujące zamówienia.
+
+    dry_run=True oznacza test bez trwałego zapisu.
+    dry_run=False oznacza właściwe generowanie danych.
+    """
+
+    _, plan = get_generation_plan()
+
+    total_to_generate = sum(plan.values())
+
+    if total_to_generate == 0:
+        print("Wszystkie zamówienia zostały już wygenerowane.")
+        return
+
+    print("=== PLAN GENEROWANIA ZAMÓWIEŃ ===")
+    print("Liczba nowych zamówień:", total_to_generate)
+    print("Rozkład statusów:", plan)
+
+    reference_data = load_order_reference_data()
+
+    rng = random.Random(RANDOM_SEED + 6000)
+
+    status_queue = build_final_status_queue(plan, rng)
+
+    next_number = get_next_order_number()
+
+    first_order_number = f"ORD-2026-{next_number:06d}"
+    last_order_number = (
+        f"ORD-2026-{next_number + total_to_generate - 1:06d}"
+    )
+
+    generated = 0
+
+    with get_connection() as connection:
+        try:
+            with connection.cursor() as cursor:
+
+                # Generowanie zamówień
+                for index, final_status in enumerate(status_queue):
+
+                    order_data = build_order_data(
+                        final_status,
+                        reference_data,
+                        rng,
+                    )
+
+                    order_number = (
+                        f"ORD-2026-{next_number + index:06d}"
+                    )
+
+                    insert_order(
+                        cursor,
+                        order_number,
+                        order_data,
+                        reference_data["statuses"],
+                    )
+
+                    generated += 1
+
+                    if generated % 250 == 0:
+                        print(
+                            f"Wygenerowano {generated} "
+                            f"z {total_to_generate} zamówień."
+                        )
+
+                print("\n=== KONTROLA WYGENEROWANYCH DANYCH ===")
+
+                # 1. Kontrola rozkładu statusów
+                cursor.execute("""
+                    SELECT os.code, COUNT(*)
+                    FROM orders o
+                    JOIN order_statuses os
+                        ON os.status_id = o.status_id
+                    WHERE o.order_number BETWEEN %s AND %s
+                    GROUP BY os.code;
+                """, (first_order_number, last_order_number))
+
+                actual_statuses = dict(cursor.fetchall())
+
+                expected_statuses = {
+                    status: count
+                    for status, count in plan.items()
+                    if count > 0
+                }
+
+                if actual_statuses != expected_statuses:
+                    raise RuntimeError(
+                        f"Nieprawidłowy rozkład statusów: "
+                        f"{actual_statuses}"
+                    )
+
+                print("Rozkład statusów: OK")
+
+                # 2. Kontrola liczby pozycji zamówień
+                cursor.execute("""
+                    SELECT
+                        COUNT(*),
+                        MIN(item_count),
+                        MAX(item_count),
+                        COUNT(*) FILTER (
+                            WHERE item_count < %s
+                               OR item_count > %s
+                        )
+                    FROM (
+                        SELECT
+                            o.order_id,
+                            COUNT(oi.order_item_id) AS item_count
+                        FROM orders o
+                        LEFT JOIN order_items oi
+                            ON oi.order_id = o.order_id
+                        WHERE o.order_number BETWEEN %s AND %s
+                        GROUP BY o.order_id
+                    ) AS item_summary;
+                """, (
+                    MIN_ITEMS_PER_ORDER,
+                    MAX_ITEMS_PER_ORDER,
+                    first_order_number,
+                    last_order_number,
+                ))
+
+                item_result = cursor.fetchone()
+
+                if item_result[0] != total_to_generate or item_result[3] != 0:
+                    raise RuntimeError(
+                        f"Błędna liczba pozycji: {item_result}"
+                    )
+
+                print(
+                    "Pozycje zamówień: OK",
+                    f"(od {item_result[1]} do {item_result[2]} na zamówienie)"
+                )
+
+                # 3. Kontrola historii statusów
+                cursor.execute("""
+                    SELECT
+                        os.code,
+                        COUNT(osh.status_history_id)
+                    FROM orders o
+                    JOIN order_statuses os
+                        ON os.status_id = o.status_id
+                    LEFT JOIN order_status_history osh
+                        ON osh.order_id = o.order_id
+                    WHERE o.order_number BETWEEN %s AND %s
+                    GROUP BY o.order_id, os.code;
+                """, (first_order_number, last_order_number))
+
+                history_results = cursor.fetchall()
+
+                invalid_histories = [
+                    (status, count)
+                    for status, count in history_results
+                    if count != len(ORDER_STATUS_PATHS[status]) + 1
+                ]
+
+                if invalid_histories:
+                    raise RuntimeError(
+                        f"Nieprawidłowa historia statusów: "
+                        f"{invalid_histories[:5]}"
+                    )
+
+                print("Kompletność historii statusów: OK")
+
+                # 4. Kontrola chronologii historii
+                cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM (
+                        SELECT
+                            osh.changed_at,
+                            LAG(osh.changed_at) OVER (
+                                PARTITION BY osh.order_id
+                                ORDER BY osh.status_history_id
+                            ) AS previous_time,
+                            o.ordered_at
+                        FROM order_status_history osh
+                        JOIN orders o
+                            ON o.order_id = osh.order_id
+                        WHERE o.order_number BETWEEN %s AND %s
+                    ) AS history_check
+                    WHERE changed_at < ordered_at
+                       OR previous_time > changed_at;
+                """, (first_order_number, last_order_number))
+
+                chronology_errors = cursor.fetchone()[0]
+
+                if chronology_errors != 0:
+                    raise RuntimeError(
+                        f"Wykryto błędy chronologii: "
+                        f"{chronology_errors}"
+                    )
+
+                print("Chronologia historii: OK")
+
+                # 5. Kontrola zgodności klienta i adresu
+                cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM orders o
+                    JOIN delivery_points dp
+                        ON dp.delivery_point_id = o.delivery_point_id
+                    WHERE o.order_number BETWEEN %s AND %s
+                      AND (
+                          dp.customer_id IS DISTINCT FROM o.customer_id
+                          OR dp.point_type <> 'CUSTOMER_ADDRESS'
+                      );
+                """, (first_order_number, last_order_number))
+
+                address_errors = cursor.fetchone()[0]
+
+                if address_errors != 0:
+                    raise RuntimeError(
+                        f"Błędne przypisania adresów: {address_errors}"
+                    )
+
+                print("Przypisanie klientów do adresów: OK")
+
+                # 6. Kontrola przypisania kurierów
+                cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM orders o
+                    JOIN order_statuses os
+                        ON os.status_id = o.status_id
+                    WHERE o.order_number BETWEEN %s AND %s
+                      AND (
+                          (
+                              os.code IN ('IN_DELIVERY', 'DELIVERED')
+                              AND o.courier_id IS NULL
+                          )
+                          OR
+                          (
+                              os.code NOT IN ('IN_DELIVERY', 'DELIVERED')
+                              AND o.courier_id IS NOT NULL
+                          )
+                      );
+                """, (first_order_number, last_order_number))
+
+                courier_errors = cursor.fetchone()[0]
+
+                if courier_errors != 0:
+                    raise RuntimeError(
+                        f"Błędne przypisania kurierów: {courier_errors}"
+                    )
+
+                print("Przypisanie kurierów: OK")
+
+            # Test nie zapisuje danych na stałe
+            if dry_run:
+                connection.rollback()
+                print("\nTRYB TESTOWY: ROLLBACK")
+            else:
+                print("\nDane zostaną zatwierdzone po zakończeniu transakcji.")
+
+        except Exception:
+            connection.rollback()
+            raise
+
+    print("\n=== GENEROWANIE ZAKOŃCZONE ===")
+    print("Utworzone zamówienia:", generated)
+
+    if dry_run:
+        print("Dane testowe nie zostały zapisane w bazie.")
+    else:
+        print("Dane zostały zapisane w bazie.")
 
 if __name__ == "__main__":
-    rng = random.Random(RANDOM_SEED)
-
-    for final_status in ("NEW", "DELIVERED", "CANCELLED"):
-        timeline = build_status_timeline(final_status, rng)
-
-        total_duration = (
-            timeline[-1][1]
-            if timeline
-            else timedelta()
-        )
-
-        ordered_at = generate_ordered_at(
-            rng,
-            total_duration,
-        )
-
-        completion_time = ordered_at + total_duration
-
-        print(f"\nStatus końcowy: {final_status}")
-        print("Złożenie zamówienia:", ordered_at)
-        print("Zakończenie ścieżki:", completion_time)
-        print("Czas realizacji:", total_duration)
+    generate_orders(dry_run=False)
