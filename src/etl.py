@@ -69,6 +69,235 @@ def load_dim_status():
     print("Statusy w hurtowni:", total)
     print("Kontrola liczby rekordów: OK")
 
+def load_dim_customer():
+    """
+    Pobiera klientów z bazy operacyjnej
+    i ładuje ich do dw.dim_customer.
+    """
+
+    # EXTRACT – pobieranie klientów
+    with get_connection() as source_connection:
+        with source_connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT
+                    customer_id,
+                    first_name,
+                    last_name,
+                    email,
+                    phone,
+                    created_at,
+                    is_active
+                FROM customers
+                ORDER BY customer_id;
+            """)
+
+            source_rows = cursor.fetchall()
+
+    print("Pobrani klienci:", len(source_rows))
+
+    # LOAD – zapis do hurtowni
+    with get_warehouse_connection() as warehouse_connection:
+        with warehouse_connection.cursor() as cursor:
+
+            for row in source_rows:
+                cursor.execute("""
+                    INSERT INTO dw.dim_customer (
+                        source_customer_id,
+                        first_name,
+                        last_name,
+                        email,
+                        phone,
+                        customer_created_at,
+                        is_active
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+
+                    ON CONFLICT (source_customer_id)
+                    DO UPDATE SET
+                        first_name = EXCLUDED.first_name,
+                        last_name = EXCLUDED.last_name,
+                        email = EXCLUDED.email,
+                        phone = EXCLUDED.phone,
+                        customer_created_at =
+                            EXCLUDED.customer_created_at,
+                        is_active = EXCLUDED.is_active,
+                        loaded_at = NOW();
+                """, row)
+
+            cursor.execute("""
+                SELECT COUNT(*)
+                FROM dw.dim_customer;
+            """)
+
+            total = cursor.fetchone()[0]
+
+    if total != len(source_rows):
+        raise RuntimeError(
+            f"Niezgodność liczby klientów: "
+            f"źródło={len(source_rows)}, hurtownia={total}"
+        )
+        
+def load_dim_product():
+    """Ładuje produkty wraz z informacjami o kategoriach."""
+
+    # EXTRACT – produkty połączone z kategoriami
+    with get_connection() as source_connection:
+        with source_connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT
+                    p.product_id,
+                    p.sku,
+                    p.name,
+                    p.category_id,
+                    c.name,
+                    c.description,
+                    p.description,
+                    p.unit,
+                    p.sale_price,
+                    p.is_active
+                FROM products p
+                JOIN categories c
+                    ON c.category_id = p.category_id
+                ORDER BY p.product_id;
+            """)
+
+            source_rows = cursor.fetchall()
+
+    print("Pobrane produkty:", len(source_rows))
+
+    # LOAD – zapis do hurtowni
+    with get_warehouse_connection() as warehouse_connection:
+        with warehouse_connection.cursor() as cursor:
+
+            for row in source_rows:
+                cursor.execute("""
+                    INSERT INTO dw.dim_product (
+                        source_product_id,
+                        sku,
+                        product_name,
+                        category_source_id,
+                        category_name,
+                        category_description,
+                        product_description,
+                        unit,
+                        current_sale_price,
+                        is_active
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+
+                    ON CONFLICT (source_product_id)
+                    DO UPDATE SET
+                        sku = EXCLUDED.sku,
+                        product_name = EXCLUDED.product_name,
+                        category_source_id = EXCLUDED.category_source_id,
+                        category_name = EXCLUDED.category_name,
+                        category_description = EXCLUDED.category_description,
+                        product_description = EXCLUDED.product_description,
+                        unit = EXCLUDED.unit,
+                        current_sale_price = EXCLUDED.current_sale_price,
+                        is_active = EXCLUDED.is_active,
+                        loaded_at = NOW();
+                """, row)
+
+            cursor.execute("""
+                SELECT
+                    COUNT(*),
+                    COUNT(DISTINCT source_product_id),
+                    COUNT(*) FILTER (
+                        WHERE current_sale_price < 0
+                    )
+                FROM dw.dim_product;
+            """)
+
+            total, unique_ids, invalid_prices = cursor.fetchone()
+
+    if total != len(source_rows) or unique_ids != total:
+        raise RuntimeError("Niezgodność liczby produktów!")
+
+    if invalid_prices:
+        raise RuntimeError(
+            f"Wykryto nieprawidłowe ceny: {invalid_prices}"
+        )
+
+    print("=== ŁADOWANIE DIM_PRODUCT ===")
+    print("Produkty w hurtowni:", total)
+    print("Unikalne identyfikatory:", unique_ids)
+    print("Nieprawidłowe ceny:", invalid_prices)
+    print("Kontrola produktów: OK")
+
+    print("=== ŁADOWANIE DIM_CUSTOMER ===")
+    print("Klienci w hurtowni:", total)
+    print("Kontrola liczby rekordów: OK")
+    
+def load_dim_courier():
+    """Ładuje kurierów do wymiaru dw.dim_courier."""
+
+    # EXTRACT
+    with get_connection() as source_connection:
+        with source_connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT
+                    courier_id,
+                    first_name,
+                    last_name,
+                    phone,
+                    email,
+                    hired_at,
+                    is_active
+                FROM couriers
+                ORDER BY courier_id;
+            """)
+
+            source_rows = cursor.fetchall()
+
+    print("Pobrani kurierzy:", len(source_rows))
+
+    # LOAD
+    with get_warehouse_connection() as warehouse_connection:
+        with warehouse_connection.cursor() as cursor:
+
+            for row in source_rows:
+                cursor.execute("""
+                    INSERT INTO dw.dim_courier (
+                        source_courier_id,
+                        first_name,
+                        last_name,
+                        phone,
+                        email,
+                        hired_at,
+                        is_active
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+
+                    ON CONFLICT (source_courier_id)
+                    DO UPDATE SET
+                        first_name = EXCLUDED.first_name,
+                        last_name = EXCLUDED.last_name,
+                        phone = EXCLUDED.phone,
+                        email = EXCLUDED.email,
+                        hired_at = EXCLUDED.hired_at,
+                        is_active = EXCLUDED.is_active,
+                        loaded_at = NOW();
+                """, row)
+
+            cursor.execute("""
+                SELECT
+                    COUNT(*),
+                    COUNT(DISTINCT source_courier_id)
+                FROM dw.dim_courier;
+            """)
+
+            total, unique_ids = cursor.fetchone()
+
+    if total != len(source_rows) or unique_ids != total:
+        raise RuntimeError("Niezgodność liczby kurierów!")
+
+    print("=== ŁADOWANIE DIM_COURIER ===")
+    print("Kurierzy w hurtowni:", total)
+    print("Unikalne identyfikatory:", unique_ids)
+    print("Kontrola kurierów: OK")
 
 if __name__ == "__main__":
     load_dim_status()
+    load_dim_customer()
+    load_dim_product()
