@@ -136,6 +136,10 @@ def load_dim_customer():
             f"Niezgodność liczby klientów: "
             f"źródło={len(source_rows)}, hurtownia={total}"
         )
+    print("=== ŁADOWANIE DIM_CUSTOMER ===")
+    print("Klienci w hurtowni:", total)
+    print("Kontrola liczby rekordów: OK")
+        
         
 def load_dim_product():
     """Ładuje produkty wraz z informacjami o kategoriach."""
@@ -224,10 +228,6 @@ def load_dim_product():
     print("Unikalne identyfikatory:", unique_ids)
     print("Nieprawidłowe ceny:", invalid_prices)
     print("Kontrola produktów: OK")
-
-    print("=== ŁADOWANIE DIM_CUSTOMER ===")
-    print("Klienci w hurtowni:", total)
-    print("Kontrola liczby rekordów: OK")
     
 def load_dim_courier():
     """Ładuje kurierów do wymiaru dw.dim_courier."""
@@ -297,7 +297,153 @@ def load_dim_courier():
     print("Unikalne identyfikatory:", unique_ids)
     print("Kontrola kurierów: OK")
 
+def load_dim_delivery_point():
+    """Ładuje adresy klientów i punkty odbioru do hurtowni."""
+
+    # EXTRACT – pobieranie punktów dostaw
+    with get_connection() as source_connection:
+        with source_connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT
+                    delivery_point_id,
+                    customer_id,
+                    point_type,
+                    point_name,
+                    street,
+                    building_number,
+                    apartment_number,
+                    postal_code,
+                    city,
+                    country_code,
+                    latitude,
+                    longitude,
+                    is_active,
+                    created_at
+                FROM delivery_points
+                ORDER BY delivery_point_id;
+            """)
+
+            source_rows = cursor.fetchall()
+
+    print("Pobrane punkty dostaw:", len(source_rows))
+
+    # LOAD – zapis do hurtowni
+    with get_warehouse_connection() as warehouse_connection:
+        with warehouse_connection.cursor() as cursor:
+
+            for row in source_rows:
+                cursor.execute("""
+                    INSERT INTO dw.dim_delivery_point (
+                        source_delivery_point_id,
+                        source_customer_id,
+                        point_type,
+                        point_name,
+                        street,
+                        building_number,
+                        apartment_number,
+                        postal_code,
+                        city,
+                        country_code,
+                        latitude,
+                        longitude,
+                        is_active,
+                        source_created_at
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s
+                    )
+
+                    ON CONFLICT (source_delivery_point_id)
+                    DO UPDATE SET
+                        source_customer_id = EXCLUDED.source_customer_id,
+                        point_type = EXCLUDED.point_type,
+                        point_name = EXCLUDED.point_name,
+                        street = EXCLUDED.street,
+                        building_number = EXCLUDED.building_number,
+                        apartment_number = EXCLUDED.apartment_number,
+                        postal_code = EXCLUDED.postal_code,
+                        city = EXCLUDED.city,
+                        country_code = EXCLUDED.country_code,
+                        latitude = EXCLUDED.latitude,
+                        longitude = EXCLUDED.longitude,
+                        is_active = EXCLUDED.is_active,
+                        source_created_at = EXCLUDED.source_created_at,
+                        loaded_at = NOW();
+                """, row)
+
+            cursor.execute("""
+                SELECT
+                    COUNT(*),
+                    COUNT(DISTINCT source_delivery_point_id),
+
+                    COUNT(*) FILTER (
+                        WHERE point_type = 'CUSTOMER_ADDRESS'
+                    ),
+
+                    COUNT(*) FILTER (
+                        WHERE point_type = 'PICKUP_POINT'
+                    ),
+
+                    COUNT(*) FILTER (
+                        WHERE
+                            (latitude IS NULL)
+                            IS DISTINCT FROM
+                            (longitude IS NULL)
+                            OR latitude NOT BETWEEN -90 AND 90
+                            OR longitude NOT BETWEEN -180 AND 180
+                    ),
+
+                    COUNT(*) FILTER (
+                        WHERE
+                            (point_type = 'CUSTOMER_ADDRESS'
+                             AND source_customer_id IS NULL)
+                            OR
+                            (point_type = 'PICKUP_POINT'
+                             AND (
+                                 source_customer_id IS NOT NULL
+                                 OR point_name IS NULL
+                             ))
+                    )
+
+                FROM dw.dim_delivery_point;
+            """)
+
+            result = cursor.fetchone()
+
+    (
+        total,
+        unique_ids,
+        customer_addresses,
+        pickup_points,
+        invalid_coordinates,
+        invalid_owners,
+    ) = result
+
+    # Walidacja wyników
+    if total != len(source_rows) or unique_ids != total:
+        raise RuntimeError("Niezgodność liczby punktów dostaw!")
+
+    if customer_addresses != 200 or pickup_points != 15:
+        raise RuntimeError("Nieprawidłowy podział punktów dostaw!")
+
+    if invalid_coordinates or invalid_owners:
+        raise RuntimeError(
+            "Wykryto błędy współrzędnych lub przypisania właściciela!"
+        )
+
+    print("=== ŁADOWANIE DIM_DELIVERY_POINT ===")
+    print("Punkty w hurtowni:", total)
+    print("Adresy klientów:", customer_addresses)
+    print("Punkty odbioru:", pickup_points)
+    print("Nieprawidłowe współrzędne:", invalid_coordinates)
+    print("Nieprawidłowe przypisania:", invalid_owners)
+    print("Kontrola lokalizacji: OK")
+    
+    
 if __name__ == "__main__":
     load_dim_status()
     load_dim_customer()
     load_dim_product()
+    load_dim_courier()
+    load_dim_delivery_point()
