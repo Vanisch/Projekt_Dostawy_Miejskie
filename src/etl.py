@@ -1,13 +1,119 @@
+import csv
+import json
+from datetime import datetime
+from pathlib import Path
+
 from src.database import (
     get_connection,
     get_warehouse_connection,
 )
 
 
+# ==================================================
+# OBSŁUGA BŁĘDÓW JAKOŚCI DANYCH
+# ==================================================
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+LOG_DIR = PROJECT_ROOT / "logs"
+REJECTED_ROWS_FILE = LOG_DIR / "etl_rejected_rows.csv"
+
+
+def log_rejected_row(
+    source_table,
+    source_id,
+    error_type,
+    error_message,
+    record,
+    log_file=REJECTED_ROWS_FILE,
+):
+    """
+    Zapisuje informacje o odrzuconym rekordzie do pliku CSV.
+    """
+
+    # Utworzenie katalogu logów, jeśli jeszcze nie istnieje
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+
+    # Sprawdzenie, czy trzeba utworzyć nagłówek CSV
+    write_header = (
+        not log_file.exists()
+        or log_file.stat().st_size == 0
+    )
+
+    with log_file.open(
+        "a",
+        encoding="utf-8",
+        newline=""
+    ) as file:
+
+        writer = csv.DictWriter(
+            file,
+            fieldnames=[
+                "timestamp",
+                "source_table",
+                "source_id",
+                "error_type",
+                "error_message",
+                "record_data",
+            ],
+        )
+
+        if write_header:
+            writer.writeheader()
+
+        writer.writerow({
+            "timestamp": datetime.now().astimezone().isoformat(
+                timespec="seconds"
+            ),
+            "source_table": source_table,
+            "source_id": source_id,
+            "error_type": error_type,
+            "error_message": error_message,
+            "record_data": json.dumps(
+                record,
+                ensure_ascii=False,
+                default=str,
+            ),
+        })
+
+# ==================================================
+# WALIDACJA STATUSÓW ZAMÓWIEŃ
+# ==================================================
+
+VALID_STATUS_CODES = {
+    "NEW",
+    "ACCEPTED",
+    "PREPARING",
+    "READY_FOR_DISPATCH",
+    "IN_DELIVERY",
+    "DELIVERED",
+    "CANCELLED",
+}
+
+
+def validate_status_code(status_code):
+    """
+    Sprawdza poprawność kodu statusu zamówienia.
+    Usuwa zbędne spacje i normalizuje wielkość liter.
+    """
+
+    if not isinstance(status_code, str):
+        raise ValueError(
+            f"Status musi być tekstem. Otrzymano: {status_code!r}"
+        )
+
+    normalized_code = status_code.strip().upper()
+
+    if normalized_code not in VALID_STATUS_CODES:
+        raise ValueError(
+            f"Nieobsługiwany kod statusu: {status_code!r}"
+        )
+
+    return normalized_code
+
 def load_dim_status():
     """
-    Pobiera statusy z bazy operacyjnej
-    i ładuje je do wymiaru dw.dim_status.
+    Pobiera statusy z bazy operacyjnej,
+    waliduje je i ładuje poprawne rekordy do hurtowni.
     """
 
     # EXTRACT – pobieranie danych ze źródła
@@ -28,11 +134,52 @@ def load_dim_status():
 
     print("Pobrane statusy:", len(source_rows))
 
-    # TRANSFORM + LOAD – zapis w hurtowni
+    # TRANSFORM – walidacja statusów
+    valid_rows = []
+    rejected_count = 0
+
+    for row in source_rows:
+        source_status_id, status_code, name, description, is_final = row
+
+        try:
+            normalized_code = validate_status_code(status_code)
+
+        except ValueError as error:
+            log_rejected_row(
+                source_table="order_statuses",
+                source_id=source_status_id,
+                error_type="INVALID_STATUS",
+                error_message=str(error),
+                record={
+                    "status_id": source_status_id,
+                    "code": status_code,
+                    "name": name,
+                    "description": description,
+                    "is_final": is_final,
+                },
+            )
+
+            rejected_count += 1
+            continue
+
+        valid_rows.append((
+            source_status_id,
+            normalized_code,
+            name,
+            description,
+            is_final,
+        ))
+
+    if not valid_rows:
+        raise RuntimeError(
+            "Nie znaleziono żadnego poprawnego statusu do załadowania."
+        )
+
+    # LOAD – zapis poprawnych statusów do hurtowni
     with get_warehouse_connection() as warehouse_connection:
         with warehouse_connection.cursor() as cursor:
 
-            for row in source_rows:
+            for row in valid_rows:
                 cursor.execute("""
                     INSERT INTO dw.dim_status (
                         source_status_id,
@@ -52,22 +199,34 @@ def load_dim_status():
                         loaded_at = NOW();
                 """, row)
 
+            accepted_ids = [
+                row[0] for row in valid_rows
+            ]
+
+            # Kontrola tylko rekordów zaakceptowanych w tym przebiegu
             cursor.execute("""
-                SELECT COUNT(*)
-                FROM dw.dim_status;
-            """)
+                SELECT
+                    COUNT(*),
+                    COUNT(DISTINCT source_status_id)
+                FROM dw.dim_status
+                WHERE source_status_id = ANY(%s);
+            """, (accepted_ids,))
 
-            total = cursor.fetchone()[0]
+            total, unique_ids = cursor.fetchone()
 
-    if total != len(source_rows):
-        raise RuntimeError(
-            f"Niezgodność liczby statusów: "
-            f"źródło={len(source_rows)}, hurtownia={total}"
-        )
+            # Walidacja wewnątrz transakcji
+            if total != len(valid_rows) or unique_ids != total:
+                raise RuntimeError(
+                    "Niezgodność liczby poprawnych statusów "
+                    "po załadowaniu do hurtowni."
+                )
 
     print("=== ŁADOWANIE DIM_STATUS ===")
-    print("Statusy w hurtowni:", total)
-    print("Kontrola liczby rekordów: OK")
+    print("Pobrane statusy:", len(source_rows))
+    print("Załadowane poprawne statusy:", total)
+    print("Odrzucone statusy:", rejected_count)
+    print("Unikalne identyfikatory:", unique_ids)
+    print("Kontrola statusów: OK")
 
 def load_dim_customer():
     """
