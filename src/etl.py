@@ -110,6 +110,36 @@ def validate_status_code(status_code):
 
     return normalized_code
 
+# ==================================================
+# WALIDACJA WYMAGANYCH WARTOŚCI
+# ==================================================
+
+def validate_required_fields(record, required_fields):
+    """
+    Sprawdza, czy wymagane pola rekordu mają wartości.
+
+    Odrzuca None oraz puste ciągi znaków.
+    """
+
+    missing_fields = []
+
+    for field in required_fields:
+        value = record.get(field)
+
+        if value is None:
+            missing_fields.append(field)
+
+        elif isinstance(value, str) and not value.strip():
+            missing_fields.append(field)
+
+    if missing_fields:
+        raise ValueError(
+            "Brak wymaganych wartości w polach: "
+            + ", ".join(missing_fields)
+        )
+
+    return True
+
 def load_dim_status():
     """
     Pobiera statusy z bazy operacyjnej,
@@ -230,8 +260,8 @@ def load_dim_status():
 
 def load_dim_customer():
     """
-    Pobiera klientów z bazy operacyjnej
-    i ładuje ich do dw.dim_customer.
+    Pobiera klientów z bazy operacyjnej,
+    waliduje ich dane i ładuje poprawne rekordy do hurtowni.
     """
 
     # EXTRACT – pobieranie klientów
@@ -254,11 +284,67 @@ def load_dim_customer():
 
     print("Pobrani klienci:", len(source_rows))
 
-    # LOAD – zapis do hurtowni
+    # TRANSFORM – walidacja rekordów
+    valid_rows = []
+    rejected_count = 0
+
+    for row in source_rows:
+
+        (
+            customer_id,
+            first_name,
+            last_name,
+            email,
+            phone,
+            created_at,
+            is_active,
+        ) = row
+
+        record = {
+            "customer_id": customer_id,
+            "first_name": first_name,
+            "last_name": last_name,
+            "email": email,
+            "phone": phone,
+            "created_at": created_at,
+            "is_active": is_active,
+        }
+
+        try:
+            validate_required_fields(
+                record,
+                (
+                    "customer_id",
+                    "first_name",
+                    "last_name",
+                    "email",
+                ),
+            )
+
+        except ValueError as error:
+            log_rejected_row(
+                source_table="customers",
+                source_id=customer_id,
+                error_type="MISSING_REQUIRED_VALUE",
+                error_message=str(error),
+                record=record,
+            )
+
+            rejected_count += 1
+            continue
+
+        valid_rows.append(row)
+
+    if not valid_rows:
+        raise RuntimeError(
+            "Nie znaleziono żadnego poprawnego klienta do załadowania."
+        )
+
+    # LOAD – zapis poprawnych klientów do hurtowni
     with get_warehouse_connection() as warehouse_connection:
         with warehouse_connection.cursor() as cursor:
 
-            for row in source_rows:
+            for row in valid_rows:
                 cursor.execute("""
                     INSERT INTO dw.dim_customer (
                         source_customer_id,
@@ -283,21 +369,34 @@ def load_dim_customer():
                         loaded_at = NOW();
                 """, row)
 
+            accepted_ids = [
+                row[0] for row in valid_rows
+            ]
+
+            # Kontrola załadowanych rekordów
             cursor.execute("""
-                SELECT COUNT(*)
-                FROM dw.dim_customer;
-            """)
+                SELECT
+                    COUNT(*),
+                    COUNT(DISTINCT source_customer_id)
+                FROM dw.dim_customer
+                WHERE source_customer_id = ANY(%s);
+            """, (accepted_ids,))
 
-            total = cursor.fetchone()[0]
+            total, unique_ids = cursor.fetchone()
 
-    if total != len(source_rows):
-        raise RuntimeError(
-            f"Niezgodność liczby klientów: "
-            f"źródło={len(source_rows)}, hurtownia={total}"
-        )
+            # Walidacja wewnątrz transakcji
+            if total != len(valid_rows) or unique_ids != total:
+                raise RuntimeError(
+                    "Niezgodność liczby poprawnych klientów "
+                    "po załadowaniu do hurtowni."
+                )
+
     print("=== ŁADOWANIE DIM_CUSTOMER ===")
-    print("Klienci w hurtowni:", total)
-    print("Kontrola liczby rekordów: OK")
+    print("Pobrani klienci:", len(source_rows))
+    print("Załadowani poprawni klienci:", total)
+    print("Odrzuceni klienci:", rejected_count)
+    print("Unikalne identyfikatory:", unique_ids)
+    print("Kontrola klientów: OK")
         
         
 def load_dim_product():
