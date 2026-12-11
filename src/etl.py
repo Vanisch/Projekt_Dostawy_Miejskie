@@ -439,7 +439,295 @@ def load_dim_delivery_point():
     print("Nieprawidłowe współrzędne:", invalid_coordinates)
     print("Nieprawidłowe przypisania:", invalid_owners)
     print("Kontrola lokalizacji: OK")
-    
+
+def load_fact_orders():
+    """Ładuje zamówienia do tabeli faktów dw.fact_orders."""
+
+    # ==================================================
+    # EXTRACT – pobieranie zamówień z bazy operacyjnej
+    # ==================================================
+
+    with get_connection() as source_connection:
+        with source_connection.cursor() as cursor:
+
+            cursor.execute("""
+                WITH order_amounts AS (
+                    SELECT
+                        order_id,
+                        COUNT(*)::SMALLINT AS item_count,
+                        SUM(
+                            ROUND(
+                                quantity * unit_price_at_order,
+                                2
+                            )
+                        )::NUMERIC(14,2) AS products_amount
+                    FROM order_items
+                    GROUP BY order_id
+                )
+
+                SELECT
+                    o.order_id,
+                    o.order_number,
+
+                    TO_CHAR(
+                        o.ordered_at AT TIME ZONE 'Europe/Warsaw',
+                        'YYYYMMDD'
+                    )::INTEGER AS date_key,
+
+                    o.customer_id,
+                    o.delivery_point_id,
+                    o.courier_id,
+                    o.status_id,
+                    o.ordered_at,
+
+                    COALESCE(oa.item_count, 0)::SMALLINT,
+                    COALESCE(
+                        oa.products_amount,
+                        0
+                    )::NUMERIC(14,2),
+
+                    o.delivery_fee,
+
+                    (
+                        COALESCE(oa.products_amount, 0)
+                        + o.delivery_fee
+                    )::NUMERIC(14,2) AS order_total
+
+                FROM orders o
+
+                LEFT JOIN order_amounts oa
+                    ON oa.order_id = o.order_id
+
+                ORDER BY o.order_id;
+            """)
+
+            source_rows = cursor.fetchall()
+
+    print("Pobrane zamówienia:", len(source_rows))
+
+    # ==================================================
+    # EXTRACT – pobranie map identyfikatorów wymiarów
+    # ==================================================
+
+    with get_warehouse_connection() as warehouse_connection:
+        with warehouse_connection.cursor() as cursor:
+
+            cursor.execute("""
+                SELECT source_customer_id, customer_key
+                FROM dw.dim_customer;
+            """)
+            customer_map = dict(cursor.fetchall())
+
+            cursor.execute("""
+                SELECT source_product_id, product_key
+                FROM dw.dim_product;
+            """)
+            product_map = dict(cursor.fetchall())
+
+            cursor.execute("""
+                SELECT
+                    source_delivery_point_id,
+                    delivery_point_key
+                FROM dw.dim_delivery_point;
+            """)
+            delivery_point_map = dict(cursor.fetchall())
+
+            cursor.execute("""
+                SELECT source_courier_id, courier_key
+                FROM dw.dim_courier;
+            """)
+            courier_map = dict(cursor.fetchall())
+
+            cursor.execute("""
+                SELECT source_status_id, status_key
+                FROM dw.dim_status;
+            """)
+            status_map = dict(cursor.fetchall())
+
+            cursor.execute("""
+                SELECT date_key
+                FROM dw.dim_date;
+            """)
+            date_keys = {
+                row[0] for row in cursor.fetchall()
+            }
+
+    # ==================================================
+    # TRANSFORM – zamiana kluczy źródłowych na DW keys
+    # ==================================================
+
+    fact_rows = []
+
+    for row in source_rows:
+
+        (
+            source_order_id,
+            order_number,
+            date_key,
+            source_customer_id,
+            source_delivery_point_id,
+            source_courier_id,
+            source_status_id,
+            ordered_at,
+            item_count,
+            products_amount,
+            delivery_fee,
+            order_total,
+        ) = row
+
+        # Sprawdzenie kompletności wymiarów
+        if source_customer_id not in customer_map:
+            raise RuntimeError(
+                f"Brak klienta w hurtowni: {source_customer_id}"
+            )
+
+        if source_delivery_point_id not in delivery_point_map:
+            raise RuntimeError(
+                f"Brak punktu dostaw: {source_delivery_point_id}"
+            )
+
+        if source_status_id not in status_map:
+            raise RuntimeError(
+                f"Brak statusu: {source_status_id}"
+            )
+
+        if source_courier_id is not None:
+            if source_courier_id not in courier_map:
+                raise RuntimeError(
+                    f"Brak kuriera: {source_courier_id}"
+                )
+
+        if date_key not in date_keys:
+            raise RuntimeError(
+                f"Brak daty w dim_date: {date_key}"
+            )
+
+        if item_count < 1:
+            raise RuntimeError(
+                f"Zamówienie bez pozycji: {source_order_id}"
+            )
+
+        customer_key = customer_map[source_customer_id]
+        delivery_point_key = delivery_point_map[
+            source_delivery_point_id
+        ]
+        courier_key = (
+            courier_map[source_courier_id]
+            if source_courier_id is not None
+            else None
+        )
+        status_key = status_map[source_status_id]
+
+        fact_rows.append((
+            source_order_id,
+            order_number,
+            date_key,
+            customer_key,
+            delivery_point_key,
+            courier_key,
+            status_key,
+            ordered_at,
+            item_count,
+            products_amount,
+            delivery_fee,
+            order_total,
+        ))
+
+    print("Przygotowane rekordy faktów:", len(fact_rows))
+
+    # ==================================================
+    # LOAD – zapis do hurtowni
+    # ==================================================
+
+    with get_warehouse_connection() as warehouse_connection:
+        with warehouse_connection.cursor() as cursor:
+
+            for row in fact_rows:
+
+                cursor.execute("""
+                    INSERT INTO dw.fact_orders (
+                        source_order_id,
+                        order_number,
+                        date_key,
+                        customer_key,
+                        delivery_point_key,
+                        courier_key,
+                        status_key,
+                        ordered_at,
+                        item_count,
+                        products_amount,
+                        delivery_fee,
+                        order_total
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s
+                    )
+
+                    ON CONFLICT (source_order_id)
+                    DO UPDATE SET
+                        order_number = EXCLUDED.order_number,
+                        date_key = EXCLUDED.date_key,
+                        customer_key = EXCLUDED.customer_key,
+                        delivery_point_key = EXCLUDED.delivery_point_key,
+                        courier_key = EXCLUDED.courier_key,
+                        status_key = EXCLUDED.status_key,
+                        ordered_at = EXCLUDED.ordered_at,
+                        item_count = EXCLUDED.item_count,
+                        products_amount = EXCLUDED.products_amount,
+                        delivery_fee = EXCLUDED.delivery_fee,
+                        order_total = EXCLUDED.order_total,
+                        loaded_at = NOW();
+                """, row)
+
+            # Kontrola załadowanych rekordów
+            cursor.execute("""
+                SELECT
+                    COUNT(*),
+                    COUNT(DISTINCT source_order_id),
+
+                    COUNT(*) FILTER (
+                        WHERE item_count < 1
+                    ),
+
+                    COUNT(*) FILTER (
+                        WHERE order_total <>
+                            products_amount + delivery_fee
+                    )
+
+                FROM dw.fact_orders;
+            """)
+
+            total, unique_ids, empty_orders, invalid_totals = (
+                cursor.fetchone()
+            )
+
+    # ==================================================
+    # WALIDACJA
+    # ==================================================
+
+    if total != len(source_rows):
+        raise RuntimeError(
+            f"Niezgodność liczby zamówień: "
+            f"źródło={len(source_rows)}, hurtownia={total}"
+        )
+
+    if unique_ids != total:
+        raise RuntimeError(
+            "Wykryto powtarzające się identyfikatory źródłowe."
+        )
+
+    if empty_orders or invalid_totals:
+        raise RuntimeError(
+            "Wykryto błędy wartości lub pozycji zamówień."
+        )
+
+    print("=== ŁADOWANIE FACT_ORDERS ===")
+    print("Zamówienia w hurtowni:", total)
+    print("Unikalne identyfikatory:", unique_ids)
+    print("Zamówienia bez pozycji:", empty_orders)
+    print("Nieprawidłowe sumy:", invalid_totals)
+    print("Kontrola fact_orders: OK")
     
 if __name__ == "__main__":
     load_dim_status()
@@ -447,3 +735,4 @@ if __name__ == "__main__":
     load_dim_product()
     load_dim_courier()
     load_dim_delivery_point()
+    load_fact_orders()
