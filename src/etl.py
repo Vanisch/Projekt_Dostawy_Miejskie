@@ -729,10 +729,488 @@ def load_fact_orders():
     print("Nieprawidłowe sumy:", invalid_totals)
     print("Kontrola fact_orders: OK")
     
+def load_fact_sales():
+    """Ładuje pozycje zamówień do dw.fact_sales."""
+
+    # EXTRACT – pobieranie pozycji z bazy operacyjnej
+    with get_connection() as source_connection:
+        with source_connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT
+                    order_item_id,
+                    order_id,
+                    product_id,
+                    quantity,
+                    unit_price_at_order
+                FROM order_items
+                ORDER BY order_item_id;
+            """)
+
+            source_rows = cursor.fetchall()
+
+    print("Pobrane pozycje zamówień:", len(source_rows))
+
+    # TRANSFORM + LOAD
+    with get_warehouse_connection() as warehouse_connection:
+        with warehouse_connection.cursor() as cursor:
+
+            # Mapowanie identyfikatorów zamówień
+            cursor.execute("""
+                SELECT source_order_id, order_fact_key
+                FROM dw.fact_orders;
+            """)
+
+            order_map = dict(cursor.fetchall())
+
+            # Mapowanie identyfikatorów produktów
+            cursor.execute("""
+                SELECT source_product_id, product_key
+                FROM dw.dim_product;
+            """)
+
+            product_map = dict(cursor.fetchall())
+
+            prepared_rows = []
+
+            # Przygotowanie rekordów
+            for row in source_rows:
+
+                (
+                    source_item_id,
+                    source_order_id,
+                    source_product_id,
+                    quantity,
+                    unit_price,
+                ) = row
+
+                if source_order_id not in order_map:
+                    raise RuntimeError(
+                        f"Brak zamówienia w hurtowni: {source_order_id}"
+                    )
+
+                if source_product_id not in product_map:
+                    raise RuntimeError(
+                        f"Brak produktu w hurtowni: {source_product_id}"
+                    )
+
+                order_fact_key = order_map[source_order_id]
+                product_key = product_map[source_product_id]
+
+                prepared_rows.append((
+                    source_item_id,
+                    order_fact_key,
+                    product_key,
+                    quantity,
+                    unit_price,
+                    quantity,
+                    unit_price,
+                ))
+
+            print("Przygotowane pozycje:", len(prepared_rows))
+
+            # LOAD – zapis pozycji
+            for row in prepared_rows:
+                cursor.execute("""
+                    INSERT INTO dw.fact_sales (
+                        source_order_item_id,
+                        order_fact_key,
+                        product_key,
+                        quantity,
+                        unit_price_at_order,
+                        line_total
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s,
+                        ROUND(%s * %s, 2)
+                    )
+
+                    ON CONFLICT (source_order_item_id)
+                    DO UPDATE SET
+                        order_fact_key = EXCLUDED.order_fact_key,
+                        product_key = EXCLUDED.product_key,
+                        quantity = EXCLUDED.quantity,
+                        unit_price_at_order =
+                            EXCLUDED.unit_price_at_order,
+                        line_total = EXCLUDED.line_total,
+                        loaded_at = NOW();
+                """, row)
+
+            # Kontrola zapisanych rekordów
+            cursor.execute("""
+                SELECT
+                    COUNT(*),
+                    COUNT(DISTINCT source_order_item_id),
+
+                    COUNT(*) FILTER (
+                        WHERE line_total <>
+                            ROUND(quantity * unit_price_at_order, 2)
+                    )
+
+                FROM dw.fact_sales;
+            """)
+
+            total, unique_ids, invalid_totals = cursor.fetchone()
+
+            # Kontrola zgodności wartości z fact_orders
+            cursor.execute("""
+                SELECT COUNT(*)
+                FROM (
+                    SELECT
+                        fo.order_fact_key,
+                        fo.products_amount,
+                        COALESCE(SUM(fs.line_total), 0) AS sales_amount
+                    FROM dw.fact_orders fo
+                    LEFT JOIN dw.fact_sales fs
+                        ON fs.order_fact_key = fo.order_fact_key
+                    GROUP BY
+                        fo.order_fact_key,
+                        fo.products_amount
+                    HAVING
+                        fo.products_amount <>
+                        COALESCE(SUM(fs.line_total), 0)
+                ) AS discrepancies;
+            """)
+
+            amount_discrepancies = cursor.fetchone()[0]
+
+    # Walidacja
+    if total != len(source_rows):
+        raise RuntimeError("Niezgodność liczby pozycji sprzedaży!")
+
+    if unique_ids != total:
+        raise RuntimeError("Wykryto zduplikowane pozycje sprzedaży!")
+
+    if invalid_totals or amount_discrepancies:
+        raise RuntimeError(
+            "Wykryto niezgodność wartości pozycji lub zamówień."
+        )
+
+    print("=== ŁADOWANIE FACT_SALES ===")
+    print("Pozycje w hurtowni:", total)
+    print("Unikalne identyfikatory:", unique_ids)
+    print("Nieprawidłowe wartości pozycji:", invalid_totals)
+    print("Niezgodności z fact_orders:", amount_discrepancies)
+    print("Kontrola fact_sales: OK")
+
+def load_fact_order_status_events():
+    """Ładuje historię zmian statusów do hurtowni."""
+
+    # ==================================================
+    # EXTRACT – pobieranie historii i obliczanie czasu
+    # ==================================================
+
+    with get_connection() as source_connection:
+        with source_connection.cursor() as cursor:
+
+            cursor.execute("""
+                WITH event_timeline AS (
+                    SELECT
+                        osh.status_history_id,
+                        osh.order_id,
+                        osh.status_id,
+                        osh.changed_at,
+                        osh.comment,
+
+                        ROW_NUMBER() OVER (
+                            PARTITION BY osh.order_id
+                            ORDER BY
+                                osh.changed_at,
+                                osh.status_history_id
+                        ) AS event_sequence,
+
+                        LEAD(osh.changed_at) OVER (
+                            PARTITION BY osh.order_id
+                            ORDER BY
+                                osh.changed_at,
+                                osh.status_history_id
+                        ) AS next_changed_at
+
+                    FROM order_status_history osh
+                )
+
+                SELECT
+                    e.status_history_id,
+                    e.order_id,
+                    e.status_id,
+                    s.code AS status_code,
+                    e.event_sequence,
+                    e.changed_at,
+
+                    CASE
+                        WHEN e.next_changed_at IS NOT NULL
+                        THEN ROUND(
+                            EXTRACT(
+                                EPOCH FROM (
+                                    e.next_changed_at - e.changed_at
+                                )
+                            )::NUMERIC / 60,
+                            2
+                        )
+                        ELSE NULL
+                    END AS duration_minutes,
+
+                    e.comment,
+                    o.courier_id,
+
+                    TO_CHAR(
+                        e.changed_at AT TIME ZONE 'Europe/Warsaw',
+                        'YYYYMMDD'
+                    )::INTEGER AS date_key
+
+                FROM event_timeline e
+
+                JOIN orders o
+                    ON o.order_id = e.order_id
+
+                JOIN order_statuses s
+                    ON s.status_id = e.status_id
+
+                ORDER BY
+                    e.order_id,
+                    e.event_sequence;
+            """)
+
+            source_rows = cursor.fetchall()
+
+    print("Pobrane zdarzenia statusów:", len(source_rows))
+
+    # ==================================================
+    # TRANSFORM – pobieranie map identyfikatorów DW
+    # ==================================================
+
+    with get_warehouse_connection() as warehouse_connection:
+        with warehouse_connection.cursor() as cursor:
+
+            cursor.execute("""
+                SELECT source_order_id, order_fact_key
+                FROM dw.fact_orders;
+            """)
+            order_map = dict(cursor.fetchall())
+
+            cursor.execute("""
+                SELECT source_status_id, status_key
+                FROM dw.dim_status;
+            """)
+            status_map = dict(cursor.fetchall())
+
+            cursor.execute("""
+                SELECT source_courier_id, courier_key
+                FROM dw.dim_courier;
+            """)
+            courier_map = dict(cursor.fetchall())
+
+            cursor.execute("""
+                SELECT date_key
+                FROM dw.dim_date;
+            """)
+            date_keys = {
+                row[0] for row in cursor.fetchall()
+            }
+
+    # Przygotowanie rekordów do załadowania
+    prepared_rows = []
+
+    for row in source_rows:
+
+        (
+            source_history_id,
+            source_order_id,
+            source_status_id,
+            status_code,
+            event_sequence,
+            changed_at,
+            duration_minutes,
+            event_comment,
+            source_courier_id,
+            date_key,
+        ) = row
+
+        # Kontrola powiązania zamówienia
+        if source_order_id not in order_map:
+            raise RuntimeError(
+                f"Brak zamówienia w hurtowni: {source_order_id}"
+            )
+
+        # Kontrola powiązania statusu
+        if source_status_id not in status_map:
+            raise RuntimeError(
+                f"Brak statusu w hurtowni: {source_status_id}"
+            )
+
+        # Kontrola daty
+        if date_key not in date_keys:
+            raise RuntimeError(
+                f"Brak daty w dim_date: {date_key}"
+            )
+
+        # Kurier jest przypisywany do zdarzeń dostawy
+        courier_key = None
+
+        if status_code in ("IN_DELIVERY", "DELIVERED"):
+
+            if source_courier_id is None:
+                raise RuntimeError(
+                    f"Brak kuriera dla zdarzenia {source_history_id}"
+                )
+
+            if source_courier_id not in courier_map:
+                raise RuntimeError(
+                    f"Nie znaleziono kuriera: {source_courier_id}"
+                )
+
+            courier_key = courier_map[source_courier_id]
+
+        # Kontrola czasu
+        if duration_minutes is not None and duration_minutes < 0:
+            raise RuntimeError(
+                f"Ujemny czas zdarzenia: {source_history_id}"
+            )
+
+        prepared_rows.append((
+            source_history_id,
+            order_map[source_order_id],
+            status_map[source_status_id],
+            date_key,
+            courier_key,
+            event_sequence,
+            changed_at,
+            duration_minutes,
+            event_comment,
+        ))
+
+    print("Przygotowane zdarzenia:", len(prepared_rows))
+
+    # ==================================================
+    # LOAD – zapis do fact_order_status_events
+    # ==================================================
+
+    with get_warehouse_connection() as warehouse_connection:
+        with warehouse_connection.cursor() as cursor:
+
+            for row in prepared_rows:
+
+                cursor.execute("""
+                    INSERT INTO dw.fact_order_status_events (
+                        source_status_history_id,
+                        order_fact_key,
+                        status_key,
+                        date_key,
+                        courier_key,
+                        event_sequence,
+                        changed_at,
+                        duration_in_status_minutes,
+                        event_comment
+                    )
+                    VALUES (
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s
+                    )
+
+                    ON CONFLICT (source_status_history_id)
+                    DO UPDATE SET
+                        order_fact_key = EXCLUDED.order_fact_key,
+                        status_key = EXCLUDED.status_key,
+                        date_key = EXCLUDED.date_key,
+                        courier_key = EXCLUDED.courier_key,
+                        event_sequence = EXCLUDED.event_sequence,
+                        changed_at = EXCLUDED.changed_at,
+                        duration_in_status_minutes =
+                            EXCLUDED.duration_in_status_minutes,
+                        event_comment = EXCLUDED.event_comment,
+                        loaded_at = NOW();
+                """, row)
+
+            # Kontrola załadowanych rekordów
+            cursor.execute("""
+                SELECT
+                    COUNT(*),
+                    COUNT(DISTINCT source_status_history_id),
+
+                    COUNT(*) FILTER (
+                        WHERE duration_in_status_minutes < 0
+                    ),
+
+                    COUNT(*) FILTER (
+                        WHERE duration_in_status_minutes IS NULL
+                    ),
+
+                    COUNT(*) FILTER (
+                        WHERE courier_key IS NULL
+                          AND status_key IN (
+                              SELECT status_key
+                              FROM dw.dim_status
+                              WHERE status_code IN (
+                                  'IN_DELIVERY',
+                                  'DELIVERED'
+                              )
+                          )
+                    )
+
+                FROM dw.fact_order_status_events;
+            """)
+
+            (
+                total,
+                unique_ids,
+                invalid_durations,
+                final_events,
+                missing_couriers,
+            ) = cursor.fetchone()
+
+            cursor.execute("""
+                SELECT COUNT(*)
+                FROM dw.fact_orders;
+            """)
+
+            expected_final_events = cursor.fetchone()[0]
+
+    # ==================================================
+    # WALIDACJA
+    # ==================================================
+
+    if total != len(source_rows):
+        raise RuntimeError(
+            f"Niezgodność liczby zdarzeń: "
+            f"źródło={len(source_rows)}, hurtownia={total}"
+        )
+
+    if unique_ids != total:
+        raise RuntimeError(
+            "Wykryto powtarzające się identyfikatory zdarzeń."
+        )
+
+    if invalid_durations:
+        raise RuntimeError(
+            f"Wykryto ujemne czasy: {invalid_durations}"
+        )
+
+    if final_events != expected_final_events:
+        raise RuntimeError(
+            "Nieprawidłowa liczba ostatnich zdarzeń historii."
+        )
+
+    if missing_couriers:
+        raise RuntimeError(
+            f"Brakuje kurierów przy zdarzeniach dostawy: "
+            f"{missing_couriers}"
+        )
+
+    print("=== ŁADOWANIE FACT_ORDER_STATUS_EVENTS ===")
+    print("Zdarzenia w hurtowni:", total)
+    print("Unikalne identyfikatory:", unique_ids)
+    print("Ostatnie zdarzenia:", final_events)
+    print("Ujemne czasy:", invalid_durations)
+    print("Brakujący kurierzy:", missing_couriers)
+    print("Kontrola historii: OK")
+
 if __name__ == "__main__":
     load_dim_status()
     load_dim_customer()
     load_dim_product()
     load_dim_courier()
     load_dim_delivery_point()
+    
+    
     load_fact_orders()
+    load_fact_sales()
+    load_fact_order_status_events()
